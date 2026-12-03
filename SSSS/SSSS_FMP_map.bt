@@ -1,0 +1,725 @@
+//------------------------------------------------
+//--- 010 Editor v13.0 Binary Template
+//
+//      File: FMP_map.bt
+//   Version: 1.0
+//   Purpose: Parse "#FMP" map / stage files (Saint Seiya, Dimps/Namco).
+//  Category: Game
+// File Mask: *.map
+//  ID Bytes: 23 46 4D 50 //#FMP
+//    Endian: PC (little-endian) and PS3 (big-endian) - auto-detected
+//   Formats: versions 1.0 (RCK, *_IFS ...) and 1.2 (most maps) - auto-detected
+//
+//   * Validation: an independent Python parser following exactly this structure covers
+//     100% of the bytes (no gaps, no overlaps) of every LE and BE sample,
+//     v1.0 and v1.2. The only leftover is 4-12 bytes of padding before the
+//     string table in *_MNS / *_IFS files, which have no .emo/.emb/.emm tables.
+//
+//   * All "ptr" fields are absolute file offsets (from the start of the file).
+//
+// FILE LAYOUT
+//   0x00  FileHeader     (0x18 bytes) + TOC[6] (0x30 bytes) + reserved
+//   0x58  SceneSettings  (120 bytes of floats + memory garbage up to the first block)
+//   ....  Groups         (section 0): named object groups {name, count, ptr -> uint16[]}
+//   ....  Objects        (section 1): 96 bytes (v1.2) / 92 bytes (v1.0) each,
+//                                     followed by the data blocks they point to (A/B/C)
+//   ....  Collisions     (section 2): table of PARTS {name, nodeCount, ptr} -> tree of
+//                                     CollisionNode (36 bytes), SubMesh, shapes ...
+//   ....  emo / emb / emm            : name lists (ResourceRef)
+//   ....  String table               : NUL-terminated strings up to the end of the file
+//------------------------------------------------
+
+LittleEndian();
+local uint32 __probe = ReadUInt(0x10);
+if (__probe != 0x50 && __probe != 0x58)
+    BigEndian();
+
+// v1.2 => ubyte[5] (minor) != 0 ; v1.0 => 0
+local int gV2 = (ReadUByte(5) != 0);
+
+local int64 gNodeLimit;   // used to find the end of the Node array
+local int __cCount = 0;   // number of blocks in Object.dataC
+
+//------------------------------------------------
+// Helper functions
+//------------------------------------------------
+string ReadRefString( int64 offset )
+{
+    if( offset == 0 )
+        return "NULL";
+    if( offset < 0 || offset >= FileSize() )
+        return "<invalid offset>";
+    return ReadString( offset );
+}
+
+string StrRead( int32 &offset )
+{
+    return ReadRefString( offset );
+}
+
+// 1 if a plausible Node (valid Matrix4x4) exists at 'pos'
+int IsNode( int64 pos )
+{
+    local int64 m = pos + (gV2 ? 28 : 24);
+    local int i;
+    local float v;
+    if( m + 64 > FileSize() )
+        return 0;
+    if( ReadFloat(m+12) != 0 || ReadFloat(m+28) != 0 || ReadFloat(m+44) != 0 || ReadFloat(m+60) != 1.0 )
+        return 0;
+    for( i = 0; i < 12; i++ )
+    {
+        v = ReadFloat( m + i*4 );
+        if( !(Abs(v) <= 100000000.0) )
+            return 0;
+    }
+    return 1;
+}
+
+void NodeLimit( uint32 p )
+{
+    if( p != 0 && p < gNodeLimit )
+        gNodeLimit = p;
+}
+
+//------------------------------------------------
+// Basic types
+//------------------------------------------------
+typedef struct {
+    int32 offset <read=StrRead>;
+} ResourceRef <bgcolor=0xC0F0FF>;
+
+typedef struct {
+    float x;
+    float y;
+    float z;
+} float3f <bgcolor=0xD0F0D0>;
+
+typedef struct {
+    float m00, m01, m02, m03;
+    float m10, m11, m12, m13;
+    float m20, m21, m22, m23;
+    float m30, m31, m32, m33;   // m30..m32 = translation
+} Matrix4x4 <bgcolor=0xF0F0F0>;
+
+// {count, offset} - if count==0 the section does not exist
+typedef struct {
+    int32 count;
+    uint32 offset <format=hex>;
+} TOCEntry <read=TOCEntryRead, bgcolor=0xFFE8C8>;
+
+string TOCEntryRead( TOCEntry &t )
+{
+    local string s;
+    SPrintf( s, "count=%d offset=0x%X", t.count, t.offset );
+    return s;
+}
+
+//------------------------------------------------
+// Header + SceneSettings
+//------------------------------------------------
+typedef struct {
+    float farClip;            // 10000.0
+    float gravityY;           // -9.8
+    int32 unkInt_4;           // 4
+    float lightDir[3];        // (0.577,-0.577,0.577) light direction
+    float ambientColor[3];    // 0.3
+    float diffuseColor[3];    // 0.7 / 1.0   (varies per map)
+    float fogNear;            // 100
+    float fogFar;             // varies (500 / 10000)
+    float fogColor[3];        // varies
+    float unkVec_1_1_1[3];    // 1,1,1
+    float unk_100;            // 100
+    float unk_300;            // 300
+    float unk_75;             // 75
+    float unk_50;             // 50
+    float unkVec_half[3];     // 0.5
+    float unk_0_1;            // 0.1 / 1.0
+    float boundsRadius;       // 1000 / 4500 / 4600 (= last float of ObjTexRef)
+    float sunAngle;           // PI/4
+} SceneSettings <bgcolor=0xA0E0FF>;
+
+typedef struct {
+    char   magic[4];                  // "#FMP"
+    ubyte  versionRevision;           // 0     (same bytes in LE and BE)
+    ubyte  versionMinor;              // 0 = v1.0 / 2 = v1.2
+    ubyte  versionMajor;              // 1
+    ubyte  versionReserved;
+    int32  unkInt_2;                  // 2
+    int32  unkInt_0;                  // 0
+    uint32 settingsOffset <format=hex>;     // 0x50 (v1.0) / 0x58 (v1.2)
+    uint32 settingsFloatsEnd <format=hex>;  // 0xC8 / 0xD0 = end of the SceneSettings floats
+    TOCEntry sections[6];             // 0=groups 1=objects 2=collisions 3=emo 4=emb 5=emm
+    byte   reserved[ settingsOffset - 0x48 ];
+} FileHeader <bgcolor=0xFFD0A0>;
+
+//------------------------------------------------
+// Section 0: object groups
+//------------------------------------------------
+typedef struct {
+    int32  nameRef <read=StrRead>;
+    int32  count;
+    uint32 dataOffset <format=hex>;     // -> uint16 objectIndex[count] (index into objects[])
+    local int64 __p = FTell();
+    if( count > 0 && dataOffset > 0 )
+    {
+        FSeek( dataOffset );
+        SetBackColor( 0xC8FFE8 );
+        uint16 objectIndex[count];
+        SetBackColor( cNone );
+        FSeek( __p );
+    }
+} GroupEntry <read=GroupEntryRead, optimize=false, bgcolor=0xC8FFE8>;
+
+string GroupEntryRead( GroupEntry &g )
+{
+    return ReadRefString( g.nameRef );
+}
+
+//------------------------------------------------
+// Scripts / events (used by Object.dataB and Node.scriptPtr)
+//   ScriptBlock -> ScriptCmd[] -> ScriptParam[] -> valor
+// Parameter types:  0=bool/int  1=int  2=float  6=string  8=int(enum)
+//------------------------------------------------
+typedef struct {
+    int32  nameRef <read=StrRead>;
+    int32  type;                          // 0,1,2,6,8
+    uint32 valuePtr <format=hex>;
+    local int64 __p = FTell();
+    if( valuePtr > 0 )
+    {
+        FSeek( valuePtr );
+        if( type == 6 )
+            string strValue;
+        else if( type == 2 )
+            float floatValue;
+        else
+            int32 intValue;
+        FSeek( __p );
+    }
+} ScriptParam <read=ScriptParamRead, optimize=false, bgcolor=0xF0D0FF>;
+
+string ScriptParamRead( ScriptParam &p )
+{
+    return ReadRefString( p.nameRef );
+}
+
+typedef struct {
+    int32  nameRef <read=StrRead>;        // "OBJECT PUSH", "OBJECT ON", "SET REF", "SET SUN",
+                                          // "PLAY SOUND 3D", "MOTION SET", "EVENT CALL"...
+    uint32 code <format=hex>;             // command id
+    int32  paramCount;
+    uint32 paramPtr <format=hex>;
+    local int64 __p = FTell();
+    if( paramCount > 0 && paramPtr > 0 )
+    {
+        FSeek( paramPtr );
+        ScriptParam params[paramCount] <optimize=false>;
+        FSeek( __p );
+    }
+} ScriptCmd <read=ScriptCmdRead, optimize=false, bgcolor=0xE8B0FF>;
+
+string ScriptCmdRead( ScriptCmd &c )
+{
+    return ReadRefString( c.nameRef );
+}
+
+typedef struct {
+    int32  nameRef <read=StrRead>;        // may be 0
+    uint32 flags <format=hex>;            // 0x100000 event / 0x2000000 sound / 0x400000 ...
+    int32  cmdCount;
+    uint32 cmdPtr <format=hex>;
+    local int64 __p = FTell();
+    if( cmdCount > 0 && cmdPtr > 0 )
+    {
+        FSeek( cmdPtr );
+        ScriptCmd cmds[cmdCount] <optimize=false>;
+        FSeek( __p );
+    }
+} ScriptBlock <bgcolor=0xE0C0FF, optimize=false>;
+
+//------------------------------------------------
+// BVH / compressed collision data (spatial accelerator)
+//   sizeA bytes (16 = origin xyz + scale, float[4]) + sizeB bytes of stream
+//   (4-byte padding filled with 0xCD)
+//------------------------------------------------
+typedef struct {
+    uint32 sizeA;
+    uint32 ptrA <format=hex>;
+    uint32 sizeB;
+    uint32 ptrB <format=hex>;
+    int32  flag;
+    local int64 __p = FTell();
+    if( ptrA > 0 && sizeA > 0 )
+    {
+        FSeek( ptrA );
+        SetBackColor( 0xD0D0A0 );
+        if( sizeA == 16 )
+            float originScale[4];
+        else
+            ubyte bvhHeader[sizeA];
+        SetBackColor( cNone );
+    }
+    if( ptrB > 0 && sizeB > 0 )
+    {
+        FSeek( ptrB );
+        SetBackColor( 0xB0B0B0 );
+        ubyte bvhStream[sizeB];
+        SetBackColor( cNone );
+    }
+    FSeek( __p );
+} BvhBlock <bgcolor=0xC0C0C0, optimize=false>;
+
+//------------------------------------------------
+// Physics body (108 bytes) - pointed to by BodyRef
+//------------------------------------------------
+typedef struct {
+    uint32 flags <format=hex>;            // 0x00020005 / 0x00010005 / 0x00030001 / 1 ...
+    uint32 bvhPtr <format=hex>;           // 0 = no BVH
+    float  params[25];                    // meaning still unknown
+    local int64 __p = FTell();
+    if( bvhPtr > 0 )
+    {
+        FSeek( bvhPtr );
+        BvhBlock bvh;
+        FSeek( __p );
+    }
+} PhysBody <bgcolor=0xC0FFC0, optimize=false>;
+
+// 8 bytes: used in Node.xPtr / Node.x2Ptr and as an item of Node.list
+typedef struct {
+    int32  marker;                        // -1 / 4 / 0x12 / id
+    uint32 bodyPtr <format=hex>;          // 0 = no body
+    local int64 __p = FTell();
+    if( bodyPtr > 0 )
+    {
+        FSeek( bodyPtr );
+        PhysBody body;
+        FSeek( __p );
+    }
+} BodyRef <optimize=false, bgcolor=0xA0FFC0>;
+
+//------------------------------------------------
+// Node (92 bytes v1.2 / 88 bytes v1.0) - Object.dataA (kind 1 and 5)
+// Nodes are stored back to back; the array ends when the next one
+// "does not look like a Node" (invalid Matrix) or when the lowest pointer is reached.
+//------------------------------------------------
+typedef struct {
+    int32  listCount;
+    uint32 listPtr <format=hex>;          // -> BodyRef[listCount]
+    uint32 scriptPtr <format=hex>;        // -> ScriptBlock (EVENT CALL etc.)
+    uint32 xPtr <format=hex>;             // -> BodyRef
+    if( gV2 )
+        uint32 x2Ptr <format=hex>;        // -> BodyRef (v1.2 only)
+    float  unkF1;                         // 10000.0 / 0.5 / 1.0 ...
+    float  unkF2;
+    Matrix4x4 matrix;
+
+    local uint32 __x2 = 0;
+    if( gV2 )
+        __x2 = x2Ptr;
+    NodeLimit( listPtr );
+    NodeLimit( scriptPtr );
+    NodeLimit( xPtr );
+    NodeLimit( __x2 );
+
+    local int64 __p = FTell();
+    if( listPtr > 0 && listCount > 0 )
+    {
+        FSeek( listPtr );
+        BodyRef bodies[listCount] <optimize=false>;
+    }
+    if( scriptPtr > 0 )
+    {
+        FSeek( scriptPtr );
+        ScriptBlock script;
+    }
+    if( xPtr > 0 )
+    {
+        FSeek( xPtr );
+        BodyRef x;
+    }
+    if( __x2 > 0 )
+    {
+        FSeek( __x2 );
+        BodyRef x2;
+    }
+    FSeek( __p );
+} Node <bgcolor=0xFFE0C0, optimize=false>;
+
+typedef struct {
+    gNodeLimit = 0x7FFFFFFF;
+    while( FTell() < gNodeLimit && IsNode( FTell() ) )
+        Node node;
+} NodeTree <optimize=false, bgcolor=0xFFF0E0>;
+
+//------------------------------------------------
+// Object.dataC: hdr[n] (72 bytes) followed by texRef[n]
+//   n = Object.cCount (1 or 2)
+//------------------------------------------------
+typedef struct {
+    uint32 endOffset <format=hex>;        // points to the TexRef / end of the matrix
+    int32  unk;                           // 0 (v1.2) / 5 (seen in v1.0)
+    Matrix4x4 matrix;
+} ObjMatrixHdr <bgcolor=0x80D0FF>;
+
+typedef struct {
+    int32 nameRef <read=StrRead>;         // "REFTEX" / "ENVTEX" / "ENVMAP" / "galaxy" ...
+    int32 unk1;
+    int32 unk2;
+    int32 unk3;
+    if( gV2 )
+    {
+        int32 minus1[4];                  // -1
+        int32 zero;
+        float nearOrClip1;                // 60.0
+        float farOrClip2;                 // 60.0
+        float boundsRadius;               // = SceneSettings.boundsRadius (4500/4600/100/10000)
+    }
+    else
+    {
+        int32 minus1[2];
+        int32 zero;
+        float nearOrClip1;
+        float farOrClip2;
+    }
+} ObjTexRef <bgcolor=0x60C0FF>;
+
+typedef struct {
+    ObjMatrixHdr hdr[ __cCount ] <optimize=false>;
+    ObjTexRef    texRef[ __cCount ] <optimize=false>;
+} ObjDataC <optimize=false, bgcolor=0x80D0FF>;
+
+//------------------------------------------------
+// Object
+//   type  : low16 = kind (1=background/model, 3=script/ENVTEX, 5=sound/area), high16 = variant
+//   flags : low16/high16 not yet deciphered
+//   cCount: number of blocks in dataC (0,1,2)
+//------------------------------------------------
+typedef struct {
+    int32  nameRef <read=StrRead>;
+    int32  type <format=hex>;
+    int32  flags <format=hex>;
+    uint32 dataA <format=hex>;            // NodeTree (kind 1 and 5)
+    uint32 dataB <format=hex>;            // ScriptBlock (kind 3 and 5)
+    int32  cCount;
+    uint32 dataC <format=hex>;            // ObjDataC (kind 1/3)
+    if( gV2 )
+        uint32 userData <format=hex>;     // usually 0x3FFFFFFF (SUN: RGB color)
+    Matrix4x4 matrix;
+
+    local int64 __p = FTell();
+    if( dataA > 0 )
+    {
+        FSeek( dataA );
+        NodeTree nodeTree;
+    }
+    if( dataB > 0 )
+    {
+        FSeek( dataB );
+        ScriptBlock script;
+    }
+    if( dataC > 0 )
+    {
+        __cCount = cCount;
+        if( __cCount < 1 )
+            __cCount = 1;
+        FSeek( dataC );
+        ObjDataC extra;
+    }
+    FSeek( __p );
+} ObjectEntry <read=ObjectEntryRead, optimize=false, bgcolor=0xFFB070>;
+
+string ObjectEntryRead( ObjectEntry &obj )
+{
+    local string s;
+    SPrintf( s, "\"%s\" (kind=%d variant=%d)", ReadRefString( obj.nameRef ), obj.type & 0xFFFF, (obj.type >> 16) & 0xFFFF );
+    return s;
+}
+
+//------------------------------------------------
+// Collisions
+//   CollisionPart[count] -> CollisionNode[nodeCount] (arvore)
+//   Node.firstChild / nextSibling = INDEX into the part's node array (-1 = none)
+//------------------------------------------------
+typedef struct {
+    float3f position;
+    float3f normal;
+} VertexDataEntry <bgcolor=0xD0FFD0>;
+
+typedef struct {
+    float x, y, z;
+    int32 flag <format=hex>;              // 0
+} CollisionVertex <bgcolor=0xB0F0B0>;
+
+typedef struct {
+    uint16 idx0, idx1, idx2;
+    uint16 flag <format=hex>;             // 0
+} CollisionTri <bgcolor=0xA0E0FF>;
+
+// primitive shape (sphere/box/...), 56 bytes
+typedef struct {
+    int32 shapeType;                      // 1,2,3 (2 = sphere, radius in param[0]?)
+    int32 zero[4];
+    float negZero;                        // -0.0
+    float zero2;
+    float param[3];                       // 2: [0]=radius (0.05); 1: (5.2,10,7.5)
+    int32 junk[4];                        // heap garbage
+} PrimShape <bgcolor=0x80FFFF>;
+
+// SubMesh.shapePtr points to shapeCount blocks of 36 bytes, in 3 formats:
+//   Prim : ref!=-1 && w1!=0         -> 2 pointers to PrimShape
+//   Hull : w4 (hullPlaneCount) != 0 -> vec3 vertices + vec4 planes
+//   Tri  : everything else          -> uint16 idx[] (groups of 4: i0,i1,i2,flag)
+typedef struct {
+    int32  ref;                           // 0
+    uint32 shapeA <format=hex>;
+    int32  r1[4];
+    uint32 shapeB <format=hex>;           // 0 no BE
+    int32  r2[2];
+    local int64 __p = FTell();
+    if( shapeA > 0 )
+    {
+        FSeek( shapeA );
+        PrimShape shapeA_data;
+    }
+    if( shapeB > 0 )
+    {
+        FSeek( shapeB );
+        PrimShape shapeB_data;
+    }
+    FSeek( __p );
+} PrimBlock <optimize=false, bgcolor=0x80FFFF>;
+
+typedef struct {
+    int32  ref;
+    int32  zero;
+    int32  vertCount;
+    uint32 vertPtr <format=hex>;
+    int32  planeCount;
+    uint32 planePtr <format=hex>;
+    int32  reserved[2];
+    int32  extraCount;                    // ??
+    local int64 __p = FTell();
+    if( vertCount > 0 )
+    {
+        FSeek( vertPtr );
+        SetBackColor( 0x90E0FF );
+        float3f hullVerts[vertCount];
+        SetBackColor( cNone );
+    }
+    if( planeCount > 0 )
+    {
+        FSeek( planePtr );
+        SetBackColor( 0xFFB0E0 );
+        float planes[planeCount * 4];     // nx,ny,nz,d
+        SetBackColor( cNone );
+    }
+    FSeek( __p );
+} HullBlock <optimize=false, bgcolor=0x70D0FF>;
+
+typedef struct {
+    int32  ref;                           // -1 (or 0)
+    int32  zero;
+    int32  idxCount;                      // total uint16 count
+    uint32 idxPtr <format=hex>;
+    int32  reserved[4];
+    int32  triCount;                      // idxCount/4
+    local int64 __p = FTell();
+    if( idxCount > 0 )
+    {
+        FSeek( idxPtr );
+        if( (idxCount % 4) == 0 )
+            CollisionTri tris[idxCount / 4];
+        else
+            uint16 indices[idxCount];
+    }
+    FSeek( __p );
+} TriBlock <optimize=false, bgcolor=0xFFD090>;
+
+typedef struct {
+    local int64 __s = FTell();
+    local uint32 __w0 = ReadUInt( __s );
+    local uint32 __w1 = ReadUInt( __s + 4 );
+    local uint32 __w4 = ReadUInt( __s + 16 );
+    if( __w0 != 0xFFFFFFFF && __w1 != 0 )
+        PrimBlock prim;
+    else if( __w4 != 0 )
+        HullBlock hull;
+    else
+        TriBlock tri;
+} ShapeBlock <optimize=false, bgcolor=0xFFE0A0>;
+
+typedef struct {
+    int32  shapeCount;
+    uint32 shapePtr <format=hex>;
+    int32  vertCount;
+    uint32 vertPtr <format=hex>;
+    uint32 bvhPtr <format=hex>;
+    local int64 __p = FTell();
+    if( vertCount > 0 )
+    {
+        FSeek( vertPtr );
+        CollisionVertex Vertices[vertCount];
+    }
+    if( shapeCount > 0 )
+    {
+        FSeek( shapePtr );
+        ShapeBlock Shapes[shapeCount] <optimize=false>;
+    }
+    if( bvhPtr > 0 )
+    {
+        FSeek( bvhPtr );
+        BvhBlock bvh;
+    }
+    FSeek( __p );
+} CollisionSubMesh <bgcolor=0xFFC0C0, optimize=false>;
+
+typedef struct {
+    int32  nameRef <read=StrRead>;
+    int32  firstChild;                    // index of the first child (-1)
+    int32  nextSibling;                   // index of the next sibling (-1)
+    int32  subMeshCount;
+    uint32 subMeshPtr <format=hex>;
+    int32  vertexCount;
+    uint32 vertexPtr <format=hex>;
+    int32  indexCount;                    // total uint16 count (3 per triangle)
+    uint32 indexPtr <format=hex>;
+    local int64 __p = FTell();
+    if( subMeshCount > 0 )
+    {
+        FSeek( subMeshPtr );
+        CollisionSubMesh SubMeshes[subMeshCount] <optimize=false>;
+    }
+    if( vertexCount > 0 )
+    {
+        FSeek( vertexPtr );
+        VertexDataEntry Vertices[vertexCount];
+    }
+    if( indexCount > 0 )
+    {
+        FSeek( indexPtr );
+        SetBackColor( 0xA0FFFF );
+        uint16 Indices[indexCount];
+        SetBackColor( cNone );
+    }
+    FSeek( __p );
+} CollisionNode <read=CollisionNodeRead, bgcolor=0xFFA0A0, optimize=false>;
+
+string CollisionNodeRead( CollisionNode &n )
+{
+    return ReadRefString( n.nameRef );
+}
+
+typedef struct {
+    int32  nameRef <read=StrRead>;
+    int32  nodeCount;
+    uint32 nodesPtr <format=hex>;
+    local int64 __p = FTell();
+    if( nodeCount > 0 )
+    {
+        FSeek( nodesPtr );
+        CollisionNode Nodes[nodeCount] <optimize=false>;
+        FSeek( __p );
+    }
+} CollisionPart <read=CollisionPartRead, bgcolor=0xFFC890, optimize=false>;
+
+string CollisionPartRead( CollisionPart &p )
+{
+    return ReadRefString( p.nameRef );
+}
+
+//------------------------------------------------
+// File body
+//------------------------------------------------
+FileHeader header;
+
+if( header.magic != "#FMP" )
+    Warning( "'#FMP' signature not found - this file may not be of this format." );
+
+// SceneSettings + garbage up to the first block
+local int64 __first = FileSize();
+local int __i;
+for( __i = 0; __i < 6; __i++ )
+    if( header.sections[__i].count > 0 && header.sections[__i].offset > 0 && header.sections[__i].offset < __first )
+        __first = header.sections[__i].offset;
+
+FSeek( header.settingsOffset );
+SceneSettings settings;
+if( __first > FTell() )
+{
+    SetBackColor( 0xC0C0C0 );
+    byte settingsPad[ __first - FTell() ];      // memory garbage (stale data)
+    SetBackColor( cNone );
+}
+
+if( header.sections[0].count > 0 && header.sections[0].offset > 0 )
+{
+    FSeek( header.sections[0].offset );
+    GroupEntry groups[ header.sections[0].count ] <optimize=false>;
+}
+
+if( header.sections[1].count > 0 && header.sections[1].offset > 0 )
+{
+    FSeek( header.sections[1].offset );
+    ObjectEntry objects[ header.sections[1].count ] <optimize=false>;
+}
+
+if( header.sections[2].count > 0 && header.sections[2].offset > 0 )
+{
+    FSeek( header.sections[2].offset );
+    CollisionPart Collisions[ header.sections[2].count ] <optimize=false>;
+}
+
+local int64 __strStart = 0;
+
+if( header.sections[3].count > 0 && header.sections[3].offset > 0 )
+{
+    FSeek( header.sections[3].offset );
+    ResourceRef emoRefs[ header.sections[3].count ] <optimize=false>;   // .emo names
+    __strStart = header.sections[3].offset + 4 * header.sections[3].count;
+}
+if( header.sections[4].count > 0 && header.sections[4].offset > 0 )
+{
+    FSeek( header.sections[4].offset );
+    ResourceRef embRefs[ header.sections[4].count ] <optimize=false>;   // .emb names
+    if( header.sections[4].offset + 4 * header.sections[4].count > __strStart )
+        __strStart = header.sections[4].offset + 4 * header.sections[4].count;
+}
+if( header.sections[5].count > 0 && header.sections[5].offset > 0 )
+{
+    FSeek( header.sections[5].offset );
+    ResourceRef emmRefs[ header.sections[5].count ] <optimize=false>;   // .emm names
+    if( header.sections[5].offset + 4 * header.sections[5].count > __strStart )
+        __strStart = header.sections[5].offset + 4 * header.sections[5].count;
+}
+
+// Files without .emo/.emb/.emm tables (*_MNS, *_IFS): the string table starts at the lowest name used
+if( __strStart == 0 )
+{
+    __strStart = FileSize();
+    for( __i = 0; __i < header.sections[1].count; __i++ )
+        if( objects[__i].nameRef > 0 && objects[__i].nameRef < __strStart )
+            __strStart = objects[__i].nameRef;
+    for( __i = 0; __i < header.sections[2].count; __i++ )
+        if( Collisions[__i].nameRef > 0 && Collisions[__i].nameRef < __strStart )
+            __strStart = Collisions[__i].nameRef;
+}
+
+// String table (NUL-terminated strings up to the end of the file)
+typedef struct {
+    string s;
+} StringEntry <read=StringEntryRead, bgcolor=0xE0E0E0>;
+
+string StringEntryRead( StringEntry &e )
+{
+    return e.s;
+}
+
+typedef struct {
+    while( FTell() < FileSize() )
+        StringEntry str;
+} StringTable <optimize=false>;
+
+FSeek( __strStart );
+StringTable stringTable;
