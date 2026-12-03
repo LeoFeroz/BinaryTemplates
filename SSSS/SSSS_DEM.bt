@@ -1,0 +1,241 @@
+//------------------------------------------------
+//--- 010 Editor v13.0 Binary Template
+//
+//      File: DEM.bt
+//   Authors: (generated with Claude from PS3 + PC samples)
+//   Version: 1.0
+//   Purpose: Parse "#DEM" demo / cutscene timeline files.
+//  Category: Game
+// File Mask: *.dem
+//  ID Bytes: 23 44 45 4D //#DEM
+//    Endian: PS3 (big-endian) and PC (little-endian) - auto-detected
+//   History:
+//     1.0  First version. Validated on 313 PC + 367 PS3 samples.
+//
+// FILE LAYOUT (all "pointers" are absolute file offsets stored as uint64)
+//
+//   0x00  "#DEM"
+//   0x04  uint32  reserved (0)
+//   0x08  uint64  nameOffset            (always 0x30)
+//   0x10  uint32  totalFrames
+//   0x14  uint32  groupCount            (= scenes / cuts)
+//   0x18  uint64  groupTableOffset
+//   0x20  uint64  slotTableOffset       (always 0x40)
+//   0x28  uint64  reserved (0)
+//   0x30  char[16] name                 (same as the file name, e.g. "BBA_AFG00")
+//   0x40  uint64 slots[160]             -> pointer to NUL-terminated resource path (0 = unused)
+//   0x540 string pool
+//   ....  GROUP[groupCount]             16 bytes each
+//   ....  COMMAND[]                     24 bytes each, pointed to by GROUP
+//   ....  uint64 paramPtr[]             pointed to by COMMAND (one pointer per parameter)
+//   ....  value pool                    4-byte values (int32 / float / NUL-terminated string)
+//
+//   GROUP   { uint32 startFrame; uint32 commandCount; uint64 commandsOffset; }
+//   COMMAND { uint32 frame;               // relative to the start of the group
+//             uint16 category;
+//             uint16 variant;
+//             uint32 paramCount;
+//             uint32 reserved (0);
+//             uint64 paramsOffset; }
+//
+// PS3 vs PC
+//   * Every integer / float is byte-swapped on PS3 (big-endian) and nothing else
+//     changes: all 308 files that exist on both platforms are IDENTICAL once the
+//     endianness is normalised.
+//   * category + variant are two separate uint16 (swapped individually). Reading
+//     them as one uint32 gives different numbers on PS3 and PC.
+//   * String parameters are NOT swapped (they are plain bytes on both platforms).
+//
+// OBSERVED (category.variant -> paramCount), for reference:
+//   0.0:3  0.1:1  0.2:2  0.3:0  0.13:4  0.14:2
+//   1.0:3  1.1:2  1.2:3  1.3:2  1.5:2  1.6:2  1.7:7  1.8:12 1.9:3  1.10:8
+//   1.11:8 1.12:7 1.13:9 1.14:5 1.15:2
+//   2.0:12 2.1:12 2.2:3  2.3:1  2.6:2
+//   3.0:4  3.1:4  3.2:1  3.3:1  3.5:2  3.6:10 3.7:10 3.8:3  3.9:6
+//   4.0:10 4.1:5  4.6:6  4.10:3
+//   5.0:11 5.1:2
+//   6.0:1  6.1:3  6.2:14 6.3:3  6.4:3  6.6:5  6.7:2  6.8:6  6.9:2  6.10:1
+// (a few types appear with a second count, e.g. 0.0:0, 1.7:2, 1.11:6, 5.0:2)
+//------------------------------------------------
+
+// ---------- endianness auto-detect ----------
+LittleEndian();
+if (ReadUInt64(8) != 0x30) {
+    BigEndian();
+}
+
+if (ReadString(0, 4) != "#DEM") {
+    Warning("Not a #DEM file.");
+    return -1;
+}
+
+local string platform;
+if (IsBigEndian()) platform = "PS3 (big-endian)";
+else               platform = "PC (little-endian)";
+Printf("DEM platform: %s\n", platform);
+
+// ---------- helpers ----------
+local int SLOT_COUNT = 160;
+
+// Parameters that are NUL-terminated strings (confirmed in 100% of the samples).
+// (category, variant, paramIndex)
+int IsStringParam(uint16 cat, uint16 variant, int idx)
+{
+    if (cat == 1 && variant == 8  && idx == 2) return 1;   // e.g. "hair"
+    if (cat == 1 && variant == 9  && idx == 1) return 1;   // "DMY", "Hair", ...
+    if (cat == 1 && variant == 10 && idx == 1) return 1;   // "DMY", "Hair", "CLOT_Side_L", ...
+    if (cat == 3 && variant == 3  && idx == 0) return 1;   // "HONK...", "GAL", "KYO", ...
+    if (cat == 3 && variant == 5  && idx <= 1) return 1;   // "KYO", "DMY"
+    if (cat == 3 && variant == 8  && idx <= 1) return 1;   // "gala", "stag"
+    return 0;
+}
+
+int LooksLikeFloat(float f)
+{
+    if (f == 0.0) return 0;
+    if (Abs(f) > 0.00001 && Abs(f) < 1000000000.0) return 1;
+    return 0;
+}
+
+// ---------- structures ----------
+typedef struct {
+    char     magic[4];
+    uint32   reserved0;
+    uint64   nameOffset      <format=hex>;
+    uint32   totalFrames;
+    uint32   groupCount;
+    uint64   groupTableOffset <format=hex>;
+    uint64   slotTableOffset  <format=hex>;
+    uint64   reserved1;
+} DEM_HEADER;
+
+// uint64 pointer -> NUL-terminated string
+typedef struct {
+    uint64 offset <format=hex>;
+    local string text = "";
+    if (offset != 0) {
+        local int64 ret = FTell();
+        FSeek(offset);
+        string path;
+        text = path;
+        FSeek(ret);
+    }
+} STRPTR <read=StrPtrRead>;
+
+string StrPtrRead(STRPTR &s)
+{
+    if (s.offset == 0) return "(none)";
+    return s.text;
+}
+
+// 160 slots = 4 global + 19 x 8 per-character + 4 trailer
+typedef struct {
+    STRPTR emo;        // model
+    STRPTR emb;        // textures
+    STRPTR emm;        // materials
+    STRPTR anim;       // character animation (.ema / .bba.ema / _EVE*.ema)
+    STRPTR face;       // face animation (.fce.ema)
+    STRPTR material;   // material animation (.mat.ema)
+    STRPTR unused6;    // never seen filled
+    STRPTR lipsync;    // .amk
+} DEM_CHARA_SLOTS;
+
+typedef struct {
+    STRPTR spx;        // slot 0   demo/XXXX.spx  (script, see SPX.bt)
+    STRPTR camera;     // slot 1   .cam.ema
+    STRPTR stageEmb;   // slot 2   stage/*.emb
+    STRPTR stageMap;   // slot 3   stage/*.map
+    DEM_CHARA_SLOTS chara[19] <optimize=false>;   // slots 4..155
+    STRPTR bba;        // slot 156 BBA/...
+    STRPTR voice;      // slot 157 *_VC / EVENT_VC/...
+    STRPTR bgm;        // slot 158 EVENT_BGM/...
+    STRPTR text;       // slot 159 text/*.tdb
+} DEM_SLOTS;
+
+// one parameter: uint64 pointer -> 4 byte value (or NUL-terminated string)
+typedef struct (uint16 cat, uint16 variant, int idx) {
+    uint64 offset <format=hex>;
+    local int    isStr = IsStringParam(cat, variant, idx);
+    local string text  = "";
+    local int32  ival  = 0;
+    local float  fval  = 0.0;
+    if (offset != 0) {
+        local int64 ret = FTell();
+        FSeek(offset);
+        if (isStr) {
+            string s;
+            text = s;
+        } else {
+            int32 value;
+            ival = value;
+            fval = ReadFloat(offset);
+        }
+        FSeek(ret);
+    }
+} PARAM <read=ParamRead>;
+
+string ParamRead(PARAM &p)
+{
+    local string r;
+    if (p.offset == 0) return "(null)";
+    if (p.isStr)       return "\"" + p.text + "\"";
+    r = Str("%d  (0x%X)", p.ival, (uint32)p.ival);
+    if (p.ival != 0 && LooksLikeFloat(p.fval)) {
+        r += Str("   float: %g", p.fval);
+    }
+    return r;
+}
+
+typedef struct {
+    uint32 frame;
+    uint16 category;
+    uint16 variant;
+    uint32 paramCount;
+    uint32 reserved;
+    uint64 paramsOffset <format=hex>;
+
+    local int64 ret = FTell();
+    local int i;
+    if (paramCount > 0) {
+        FSeek(paramsOffset);
+        for (i = 0; i < paramCount; i++) {
+            PARAM param(category, variant, i);
+        }
+        FSeek(ret);
+    }
+} COMMAND <read=CommandRead>;
+
+string CommandRead(COMMAND &c)
+{
+    return Str("frame %d   type %d.%d   %d params", c.frame, c.category, c.variant, c.paramCount);
+}
+
+typedef struct {
+    uint32 startFrame;
+    uint32 commandCount;
+    uint64 commandsOffset <format=hex>;
+
+    local int64 ret = FTell();
+    if (commandCount > 0) {
+        FSeek(commandsOffset);
+        COMMAND cmd[commandCount] <optimize=false>;
+        FSeek(ret);
+    }
+} GROUP <read=GroupRead>;
+
+string GroupRead(GROUP &g)
+{
+    return Str("starts at frame %d, %d commands", g.startFrame, g.commandCount);
+}
+
+// ---------- parse ----------
+DEM_HEADER header;
+
+FSeek(header.nameOffset);
+char name[16];
+
+FSeek(header.slotTableOffset);
+DEM_SLOTS slots;
+
+FSeek(header.groupTableOffset);
+GROUP groups[header.groupCount] <optimize=false>;

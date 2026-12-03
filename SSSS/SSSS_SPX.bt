@@ -1,0 +1,95 @@
+//------------------------------------------------
+//--- 010 Editor v13.0 Binary Template
+//
+//      File: SPX.bt
+//   Authors: (generated with Claude from PS3 + PC samples)
+//   Version: 1.0
+//   Purpose: Parse "#SPX ver 0.01" demo script files (companion of the .dem files,
+//            e.g. BBA_AFG00.spx <-> BBA_AFG00.dem, referenced by DEM slot 0).
+//  Category: Game
+// File Mask: *.spx
+//  ID Bytes: 23 53 50 58 //#SPX
+//    Endian: LE (identical on PS3 and PC)
+//   History:
+//     1.0  First version. Header + code blob + string table.
+//          Validated on 109 PS3 + 109 PC samples.
+//
+// PS3 vs PC: the 109 .spx files are BYTE-FOR-BYTE IDENTICAL on both platforms
+// (the script is little-endian on both), so there is no endianness switch here.
+//
+// FILE LAYOUT
+//   0x00  char[16]  "#SPX ver 0.01" + NULs
+//   0x10  uint32    0x20   header size
+//   0x14  uint32    0x24   code start; ALSO the base of every string offset
+//   0x18  uint32    1
+//   0x1C  uint32    0
+//   0x20  uint32    0x1B0  (constant in every sample - looks like a locals/stack size)
+//   0x24  byte[]    bytecode (always ends with 95 76)
+//   ....  strings   NUL-terminated, packed back to back, run to the end of the file
+//
+// STRINGS: the bytecode pushes a string with the instruction  "08 30 <uint32 off>"
+// where  off = (string position in file) - 0x24.  Each string in the samples is
+// referenced exactly this way, so the SPX_STRING.refOffset shown below is the value
+// you search for in the code (4 bytes, little-endian, after "08 30").
+//
+// There is no length field for the code, so the string table start is found by
+// scanning backwards from EOF over printable-ASCII / NUL bytes. 0x76 ('v') is the
+// final RET opcode of the code, not text, so it is excluded.
+//
+// NOT DONE: the bytecode itself is not disassembled (opcode set not documented);
+// it is shown as a raw byte array.
+//------------------------------------------------
+
+LittleEndian();
+
+if (ReadString(0, 4) != "#SPX") {
+    Warning("Not a #SPX file.");
+    return -1;
+}
+
+typedef struct {
+    char   magic[16];
+    uint32 headerSize <format=hex>;   // 0x20
+    uint32 codeOffset <format=hex>;   // 0x24 (also string offset base)
+    uint32 version;                   // 1
+    uint32 reserved;                  // 0
+    uint32 prologueSize <format=hex>; // 0x1B0 in every sample
+} SPX_HEADER;
+
+SPX_HEADER header;
+
+// ---- locate the end of the code / start of the string table ----
+local int64 fileSize = FileSize();
+local int64 codeBase = header.codeOffset;
+local int64 stringStart = fileSize;
+local ubyte ch;
+
+while (stringStart > codeBase) {
+    ch = ReadUByte(stringStart - 1);
+    if (ch == 0 || (ch >= 0x20 && ch < 0x7F)) stringStart--;
+    else break;
+}
+if (stringStart < fileSize && ReadUByte(stringStart) == 0x76) {
+    stringStart++;   // final 0x76 (RET) belongs to the code
+}
+
+// ---- code ----
+FSeek(codeBase);
+ubyte prologue[header.prologueSize];                          // identical in every file
+ubyte body[stringStart - codeBase - header.prologueSize];     // per-demo code
+
+// ---- strings ----
+typedef struct {
+    local int64 startPos  = FTell();
+    local uint32 refOffset = (uint32)(startPos - codeBase);   // value used by "08 30 <off>"
+    string text;
+} SPX_STRING <read=SpxStringRead>;
+
+string SpxStringRead(SPX_STRING &s)
+{
+    return Str("[ref 0x%X]  %s", s.refOffset, s.text);
+}
+
+while (!FEof()) {
+    SPX_STRING str;
+}

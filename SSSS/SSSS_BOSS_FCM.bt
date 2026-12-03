@@ -1,0 +1,62 @@
+//------------------------------------------------
+//--- 010 Editor v16.0.2 Binary Template
+//
+//      File: BOSS_FCM.bt
+//   Authors: LeoFeroz (modder)
+//   Version: 1.0
+//   Purpose: BOSS FCM format research (battle parameters / configs).
+//  Category: Game
+// File Mask: *.fcm
+//  ID Bytes: 23 46 43 4D //#FCM
+//    Endian: LE (the FormatExtra field is inverted in big endian)
+//
+//   WARNING: Only for BOSS FCM. Battle (normal) FCM entries are smaller;
+//            use SSSS_FCM.bt for those.
+//------------------------------------------------
+
+
+LittleEndian();
+struct FCM_HEADER {
+    char    Format[4]; //#FCM
+    uint16   FormatExtra <format=hex>; //It is inverted in big endian.
+    uint16   null;
+    int32   EntriesAmount;
+    uint32   null;
+    uint64  EntriesOffset <format=hex>;
+    uint32  null;
+    uint32  null;
+} header;
+
+
+struct FCM_BOSS_Struct {
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    int32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint64  unk64;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint64  unk64;
+    int16  unk16;
+    int16  unk16;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    uint32  unk32;
+    int16  unk16;
+    int16  unk16;
+    uint32  unk32;
+    uint32  unk32;
+};
+
+FCM_BOSS_Struct FCM_Entry[header.EntriesAmount];
