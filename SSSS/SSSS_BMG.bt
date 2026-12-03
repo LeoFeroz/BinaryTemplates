@@ -1,0 +1,64 @@
+//------------------------------------------------
+//--- 010 Editor v13.0 Binary Template
+//
+//      File: BMG.bt   (BbaMessageData.bmg)
+//   Version: 1.1  (revision)
+//   Purpose: Subtitle timing table of the BBA demos.
+//  Category: Game
+// File Mask: *.bmg
+//  ID Bytes: 23 42 4D 47 //#BMG
+//    Endian: LE / BE - auto-detected (endian mark at 0x04)
+//
+//   * The same BBA name repeats: one entry per subtitle line. Names are pooled
+//     (stored once, offsets repeat).
+//------------------------------------------------
+
+local int isBE = (ReadUByte(4) == 0xFF && ReadUByte(5) == 0xFE);
+LittleEndian();
+if (isBE) BigEndian();
+
+// the checker is always read as little-endian: FE FF -> 0xFFFE = LE, FF FE -> 0xFEFF = BE
+typedef enum <uint16> {
+    LE = 0xFFFE,
+    BE = 0xFEFF
+} ENDIAN_CHECK;
+
+if (ReadString(0, 4) != "#BMG") { Warning("Not a #BMG file."); return -1; }
+
+typedef struct {
+    char   magic[4];
+    LittleEndian();
+    ENDIAN_CHECK endian;       // FE FF = LE, FF FE = BE
+    if (isBE) BigEndian();
+    uint16 reserved;           // 00 00
+    uint32 numEntries;
+    uint32 reserved0;
+    uint64 tableOffset <format=hex>;
+    uint64 reserved1;
+    uint64 reserved2;
+} BMG_HEADER;
+
+typedef struct {
+    uint64 offset <format=hex>;
+    local int64 ret = FTell();
+    FSeek(offset);
+    string text;
+    FSeek(ret);
+} STRPTR <read=StrPtrRead>;
+string StrPtrRead(STRPTR &s) { return s.text; }
+
+typedef struct {
+    STRPTR bbaName;
+    uint32 textId;
+    uint32 startFrame;
+    uint32 endFrame;
+    uint32 reserved;
+} BMG_ENTRY <read=BmgRead>;
+string BmgRead(BMG_ENTRY &e)
+{
+    return Str("%s  text %d  frames %d-%d", e.bbaName.text, e.textId, e.startFrame, e.endFrame);
+}
+
+BMG_HEADER header;
+FSeek(header.tableOffset);
+BMG_ENTRY entry[header.numEntries] <optimize=false>;
