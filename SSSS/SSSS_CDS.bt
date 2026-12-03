@@ -1,0 +1,76 @@
+//------------------------------------------------
+//--- 010 Editor v13.0 Binary Template
+//
+//      File: CDS.bt   (cmn_demo_spec.cds)
+//   Version: 1.1  (revision)
+//   Purpose: Master list of all demos: one entry per .dem (BBA_xxx / EVE_x_xx_x_xxx).
+//  Category: Game
+// File Mask: *.cds
+//  ID Bytes: 23 43 44 53 //#CDS
+//    Endian: LE / BE - auto-detected (endian mark at 0x04)
+//
+// ENTRY FIELDS
+//   uint64 demoName   -> "BBA_SEY00" / "EVE_0_00_0_ARA"  == DEM header name
+//   uint64 charName   -> e.g. "SEY" ("NULL" for EVE demos). Equals the first
+//                        character slot of the .dem in 278/278 checked BBA demos
+//   uint64 extraName  -> "NULL", "", or a character code (also found among the
+//                        .dem's character slots)
+//   uint32 tdbIndexA  -> 0xFFFFFFFF = none. Shared by the variants of one
+//                        character (SEY00..02 = 0,1,2; SEY03 = 0 again)
+//   uint32 tdbIndexB  -> 0xFFFFFFFF = none. Rare (0,3,8,59,70..73 in the sample)
+//
+//   * Strings are pooled right after the table; duplicates share one offset.
+//------------------------------------------------
+
+local int isBE = (ReadUByte(4) == 0xFF && ReadUByte(5) == 0xFE);
+LittleEndian();
+if (isBE) BigEndian();
+
+// the checker is always read as little-endian: FE FF -> 0xFFFE = LE, FF FE -> 0xFEFF = BE
+typedef enum <uint16> {
+    LE = 0xFFFE,
+    BE = 0xFEFF
+} ENDIAN_CHECK;
+
+if (ReadString(0, 4) != "#CDS") { Warning("Not a #CDS file."); return -1; }
+
+typedef struct {
+    char   magic[4];
+    LittleEndian();
+    ENDIAN_CHECK endian;       // FE FF = LE, FF FE = BE
+    if (isBE) BigEndian();
+    uint16 reserved;           // 00 00
+    uint32 numEntries;
+    uint32 reserved0;
+    uint64 tableOffset <format=hex>;
+} CDS_HEADER;
+
+typedef struct {
+    uint64 offset <format=hex>;
+    local string text = "";
+    if (offset != 0) {
+        local int64 ret = FTell();
+        FSeek(offset);
+        string s;
+        text = s;
+        FSeek(ret);
+    }
+} STRPTR <read=StrPtrRead>;
+string StrPtrRead(STRPTR &s) { return s.text; }
+
+typedef struct {
+    uint64 index;
+    STRPTR demoName;
+    STRPTR charName;
+    STRPTR extraName;
+    uint32 tdbIndexA <format=hex>;   // 0xFFFFFFFF = none
+    uint32 tdbIndexB <format=hex>;   // 0xFFFFFFFF = none
+} CDS_ENTRY <read=CdsRead>;
+string CdsRead(CDS_ENTRY &e)
+{
+    return Str("%s  char=%s  extra=%s", e.demoName.text, e.charName.text, e.extraName.text);
+}
+
+CDS_HEADER header;
+FSeek(header.tableOffset);
+CDS_ENTRY entry[header.numEntries] <optimize=false>;
